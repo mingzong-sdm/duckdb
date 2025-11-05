@@ -10,6 +10,60 @@
 
 namespace duckdb {
 
+namespace {
+
+bool CompareValues(const Value &v1, const Value &v2, const OrderByStatistics order) {
+	return (order == OrderByStatistics::MAX && v1 < v2) || (order == OrderByStatistics::MIN && v1 > v2);
+}
+
+template <typename It, typename End>
+void AddRowGroups(It it, End end, vector<optional_ptr<RowGroup>> &ordered_row_groups, const idx_t row_limit,
+                  const OrderByColumnType column_type, const OrderByStatistics stat_type) {
+	const auto opposite_stat_type =
+	    stat_type == OrderByStatistics::MAX ? OrderByStatistics::MIN : OrderByStatistics::MAX;
+
+	idx_t qualifying_tuples = 0;
+	idx_t qualify_later = 0;
+
+	auto last_unresolved_row_group = it;
+	idx_t last_unresolved_row_group_sum = last_unresolved_row_group->second.second.get().count;
+	auto last_unresolved_boundary =
+	    RowGroupReorderer::RetrieveStat(*last_unresolved_row_group->second.first, opposite_stat_type, column_type);
+
+	for (; it != end; ++it) {
+		auto &current_key = it->first;
+		auto &row_group = it->second.second;
+
+		while (last_unresolved_row_group != it) {
+			if (!CompareValues(current_key, last_unresolved_boundary, stat_type)) {
+				if (current_key != std::prev(it)->first) {
+					// Row groups overlap: we can only guarantee one additional qualifying tuple
+					qualifying_tuples += qualify_later;
+					qualify_later = 0;
+					qualifying_tuples++;
+				} else {
+					// Row groups have the same order value, we can only guarantee a qualifying tuple later
+					qualify_later++;
+				}
+
+				break;
+			}
+			// Row groups do not overlap: we can guarantee that the tuples qualify
+			qualifying_tuples = last_unresolved_row_group_sum;
+			++last_unresolved_row_group;
+			last_unresolved_row_group_sum += last_unresolved_row_group->second.second.get().count;
+			last_unresolved_boundary = RowGroupReorderer::RetrieveStat(*last_unresolved_row_group->second.first,
+			                                                           opposite_stat_type, column_type);
+		}
+		if (qualifying_tuples >= row_limit) {
+			return;
+		}
+		ordered_row_groups.emplace_back(row_group);
+	}
+}
+
+} // namespace
+
 TableScanState::TableScanState() : table_state(*this), local_state(*this) {
 }
 
@@ -112,7 +166,7 @@ void ScanFilterInfo::SetFilterAlwaysTrue(idx_t filter_idx) {
 
 RowGroupReorderer::RowGroupReorderer(const RowGroupOrderOptions &options)
     : column_idx(options.column_idx), order_by(options.order_by), order_type(options.order_type),
-      column_type(options.column_type), offset(0), initialized(false) {
+      column_type(options.column_type), row_limit(options.row_limit), offset(0), initialized(false) {
 }
 
 optional_ptr<RowGroup> RowGroupReorderer::GetNextRowGroup(optional_ptr<RowGroup> row_group) {
@@ -134,6 +188,51 @@ Value RowGroupReorderer::RetrieveStat(const BaseStatistics &stats, OrderByStatis
 	return Value();
 }
 
+void RowGroupReorderer::SetRowGroupVectorWithLimit(
+    const multimap<Value, pair<unique_ptr<BaseStatistics>, reference<RowGroup>>> &row_group_map) {
+	D_ASSERT(row_limit.IsValid());
+
+	const auto stat_type = order_type == RowGroupOrderType::ASC ? OrderByStatistics::MIN : OrderByStatistics::MAX;
+	ordered_row_groups.reserve(row_group_map.size());
+
+	Value previous_key;
+	if (order_type == RowGroupOrderType::ASC) {
+		auto it = row_group_map.begin();
+		auto end = row_group_map.end();
+		AddRowGroups(it, end, ordered_row_groups, row_limit.GetIndex(), column_type, stat_type);
+	} else {
+		auto it = row_group_map.rbegin();
+		auto end = row_group_map.rend();
+		AddRowGroups(it, end, ordered_row_groups, row_limit.GetIndex(), column_type, stat_type);
+	}
+}
+
+bool RowGroupReorderer::AddRowGroupWithLimit(const Value &order_by_value, BaseStatistics &row_group_stats,
+                                             reference<RowGroup> current_row_group, const Value &previous_order_by,
+                                             reference<BaseStatistics> &last_row_group_stats, idx_t &qualifying_tuples,
+                                             idx_t &seen_tuples, OrderByStatistics stat_type) {
+	auto new_row_group_boundary = RetrieveStat(row_group_stats, stat_type, column_type);
+	if ((stat_type == OrderByStatistics::MAX && new_row_group_boundary < order_by_value) ||
+	    (stat_type == OrderByStatistics::MIN && new_row_group_boundary > order_by_value)) {
+		// Row groups do not overlap: we can guarantee that the tuples up until now qualify
+		last_row_group_stats = row_group_stats;
+		qualifying_tuples = seen_tuples;
+	} else {
+		if (!previous_order_by.IsNull() && order_by_value != previous_order_by) {
+			// Only if the opposite boundaries are inequal, we can guarantee to have >= 1 distinct qualifying rows.
+			// We need distinctness as there may be secondary orders that qualify rows in later row groups.
+			qualifying_tuples++;
+		}
+	}
+	if (qualifying_tuples >= row_limit.GetIndex()) {
+		return true;
+	}
+
+	seen_tuples += current_row_group.get().count;
+	ordered_row_groups.emplace_back(current_row_group);
+	return false;
+}
+
 optional_ptr<RowGroup> RowGroupReorderer::GetRootSegment(RowGroupSegmentTree &row_groups) {
 	if (initialized) {
 		return ordered_row_groups.empty() ? nullptr : ordered_row_groups[0];
@@ -141,25 +240,30 @@ optional_ptr<RowGroup> RowGroupReorderer::GetRootSegment(RowGroupSegmentTree &ro
 
 	initialized = true;
 
-	multimap<Value, const reference<RowGroup>> row_group_map;
+	multimap<Value, pair<unique_ptr<BaseStatistics>, reference<RowGroup>>> row_group_map;
 	for (auto &row_group : row_groups.Segments()) {
 		auto stats = row_group.GetStatistics(column_idx);
 		Value comparison_value = RetrieveStat(*stats, order_by, column_type);
-		row_group_map.emplace(comparison_value, row_group);
+		row_group_map.emplace(std::piecewise_construct, std::forward_as_tuple(comparison_value),
+		                      std::forward_as_tuple(std::move(stats), row_group));
 	}
 
 	if (row_group_map.empty()) {
 		return nullptr;
 	}
 
-	ordered_row_groups.reserve(row_group_map.size());
-	if (order_type == RowGroupOrderType::ASC) {
-		for (auto &row_group : row_group_map) {
-			ordered_row_groups.emplace_back(row_group.second);
-		}
+	if (row_limit.IsValid()) {
+		SetRowGroupVectorWithLimit(row_group_map);
 	} else {
-		for (auto it = row_group_map.rbegin(); it != row_group_map.rend(); ++it) {
-			ordered_row_groups.emplace_back(it->second);
+		ordered_row_groups.reserve(row_group_map.size());
+		if (order_type == RowGroupOrderType::ASC) {
+			for (auto &row_group : row_group_map) {
+				ordered_row_groups.emplace_back(row_group.second.second);
+			}
+		} else {
+			for (auto it = row_group_map.rbegin(); it != row_group_map.rend(); ++it) {
+				ordered_row_groups.emplace_back(it->second.second);
+			}
 		}
 	}
 
